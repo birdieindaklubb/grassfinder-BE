@@ -8,4 +8,9 @@
     <AssemblyName>grassfinder</AssemblyName>
   </PropertyGroup>
 
+  <ItemGroup>
+    <None Update="LICENSE" CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+  </ItemGroup>
+
 </Project>

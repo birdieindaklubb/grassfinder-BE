@@ -1,13 +1,14 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
-using System.Numerics;
 using System.Threading.Tasks;
 
 public enum Version
 {
     PostB1_5,
-    Post1_8
+    Post1_8,
+    Bedrock
 }
 
 public enum Rotation
@@ -94,227 +95,233 @@ public readonly struct Offset
         => HashCode.Combine(X, Y, Z);
 }
 
-public class grassfinder
+internal readonly record struct Observation(Position Position, Offset Offset, int? Drop);
+
+internal static class Grassfinder
 {
-    private const string Path = "offsets.txt";
     private const int XMult = 0x2fc20f;
     private const int ZMult = 0x6ebfff5;
     private const long LcgMult = 0x285b825;
     private const long LcgAddend = 11;
 
-    public static void Main(string[] args)
+    private static readonly Rotation[] Rotations = {
+        Rotation.None_0, Rotation.Clockwise_90, Rotation.Rotate_180, Rotation.Clockwise_270
+    };
+
+    public static int Main(string[] args)
     {
-        int spawnrange = 2000;
-        (int yMin, int yMax) yrange = (63, 85);
-
-        List<(Position pos, Offset off)> rawRows = LoadGrassPositions(Path);
-        int grassCount = rawRows.Count;
-        if (grassCount == 0)
+        if (Array.Exists(args, arg => arg is "--help" or "-h"))
         {
-            throw new Exception("no grass found in file offsets.txt");
+            Console.WriteLine("""
+                grassfinder [--bedrock | --post-1.8 | --post-b1.5]
+                  --input=PATH          Input file. Defaults to offsets.txt.
+                  --radius=N           Search a circle of radius N from --center.
+                  --center=X,Z         Horizontal search center. Defaults to 0,0.
+                  --y-min=N --y-max=N  Inclusive heights for the legacy Java hash or grass drop.
+                  --rot=MODE           None_0, Clockwise_90, Rotate_180, Clockwise_270, All.
+                  --exact              Require an exact match. Default in Bedrock mode.
+                  --max-avg-delta=N    Require an average error below N. Zero means exact.
+                  --bedrock-y          Match the base Y step from the fifth column.
+                  --bedrock-drop       Match seventh-column grass drops and search height.
+                """);
+            return 0;
         }
 
-        bool deltaMode = true;
-        double maxAvgDelta = 2.0;
-        double maxTotalDelta = maxAvgDelta * grassCount;
-
-        Version version = Version.PostB1_5;
-        Rotation selectedRotation = Rotation.None_0;
-
-        foreach (var arg in args)
+        try
         {
-            if (arg == "--post-1.8")
+            SearchOptions settings = SearchOptions.Parse(args);
+            List<Observation> rows = LoadObservations(settings.Input);
+            if (rows.Count == 0)
+                throw new ArgumentException("The input has no offset rows.");
+            if (settings.MatchBedrockDrop && !rows.Exists(row => row.Drop.HasValue))
+                throw new ArgumentException("--bedrock-drop requires at least one seventh-column grass drop.");
+
+            Console.WriteLine($"Running with version: {settings.Version}");
+            Console.WriteLine($"Rotation mode: {settings.Rotation}");
+            Console.WriteLine($"Thread count: {Environment.ProcessorCount}");
+            if (settings.Version == Version.Bedrock)
             {
-                version = Version.Post1_8;
+                string axes = settings.MatchBedrockY ? "X/Y/Z" : "X/Z";
+                string height = settings.MatchBedrockDrop ? $"Y {settings.MinY} through {settings.MaxY}"
+                    : "world Y undetermined";
+                Console.WriteLine($"Matching Bedrock base steps {axes}, {height}");
             }
-            else if (arg.StartsWith("--rot="))
+
+            Position origin = rows[0].Position;
+            Rotation[] rotations = settings.Rotation == Rotation.All ? Rotations : new[] { settings.Rotation };
+            foreach (Rotation rotation in rotations)
             {
-                string rotVal = arg.Substring(6);
-                if (Enum.TryParse<Rotation>(rotVal, true, out var parsedRot))
-                {
-                    selectedRotation = parsedRot;
-                }
+                Console.WriteLine();
+                SearchRotation(settings, ApplyRotation(rows, origin, rotation), origin, rotation);
             }
+
+            return 0;
         }
-
-        Console.WriteLine($"Running with version: {version}");
-        Console.WriteLine($"Rotation mode: {selectedRotation}");
-        Console.WriteLine($"Thread count: {Environment.ProcessorCount}");
-
-        (int yMin, int yMax) = version switch
+        catch (Exception failure) when (failure is ArgumentException or IOException or UnauthorizedAccessException or OverflowException)
         {
-            Version.PostB1_5 => yrange,
-            Version.Post1_8 => (0, 1),
-            _ => (0, 0)
-        };
-
-        List<Rotation> rotationsToTest = new List<Rotation>();
-        if (selectedRotation == Rotation.All)
-        {
-            rotationsToTest.Add(Rotation.None_0);
-            rotationsToTest.Add(Rotation.Clockwise_90);
-            rotationsToTest.Add(Rotation.Rotate_180);
-            rotationsToTest.Add(Rotation.Clockwise_270);
+            Console.Error.WriteLine(failure.Message);
+            return 1;
         }
-        else
+    }
+
+    private static void SearchRotation(SearchOptions settings, Observation[] rows, Position origin, Rotation rotation)
+    {
+        var (minX, endX, minZ, endZ) = settings.Bounds();
+        bool bedrock = settings.Version == Version.Bedrock;
+        bool useBaseY = !bedrock || settings.MatchBedrockY;
+        bool exact = settings.MaxAverageDelta == 0;
+        double limit = exact ? 1 : settings.MaxAverageDelta * rows.Length;
+        object consoleLock = new();
+        long matchCount = 0;
+        var label = rotation.ToString();
+        string padding = new(' ', 14 - label.Length);
+
+        Parallel.For(minX, endX, x =>
         {
-            rotationsToTest.Add(selectedRotation);
-        }
-
-        foreach (var currentRotation in rotationsToTest)
-        {
-            Console.WriteLine();
-
-            var rotatedRows = ApplyRotation(rawRows, currentRotation);
-            Position recorigin = rotatedRows[0].pos;
-
-            string rotString = currentRotation.ToString();
-            string padding = new string(' ', 14 - rotString.Length);
-            object consoleLock = new object();
-
-            Parallel.For(-spawnrange, spawnrange, x =>
+            int firstZ = minZ, stopZ = endZ;
+            if (settings.Radius is int radius)
             {
-                for (int z = -spawnrange; z < spawnrange; z++)
+                long dx = (long)x - settings.CenterX;
+                int span = (int)Math.Sqrt((long)radius * radius - dx * dx);
+                firstZ = settings.CenterZ - span;
+                stopZ = settings.CenterZ + span + 1;
+            }
+
+            for (int z = firstZ; z < stopZ; z++)
+            {
+                if (settings.Version == Version.PostB1_5)
                 {
-                    for (int y = yMin; y < yMax; y++)
+                    for (long y = settings.MinY; y <= settings.MaxY; y++)
                     {
-                        Position testpos = new Position(x, y, z);
-
-                        if (deltaMode)
-                        {
-                            double? maybeAvgDelta = GetPosDelta(testpos, rotatedRows, recorigin, version, grassCount, maxTotalDelta);
-                            if (maybeAvgDelta.HasValue)
-                            {
-                                PrintMatch($"avg delta: {maybeAvgDelta.Value:F3}");
-                            }
-                        }
-                        else if (CheckPos(testpos, rotatedRows, recorigin, version))
-                        {
-                            PrintMatch("matches");
-                        }
-
-                        void PrintMatch(string status)
-                        {
-                            Position delta = testpos - recorigin;
-
-                            lock (consoleLock)
-                            {
-                                Console.WriteLine($"[{rotString}]{padding} {x,6}{y,6}{z,6}    {status}    delta: {delta.X,6}{delta.Y,6}{delta.Z,6}");
-                            }
-                        }
+                        Position candidate = new(x, (int)y, z);
+                        int delta = BaseDelta(candidate, rows, settings.Version, useBaseY, limit);
+                        if (delta < limit)
+                            PrintMatch(candidate, delta, heightKnown: true);
                     }
+                    continue;
                 }
-            });
-        }
-    }
 
-    private static List<(Position pos, Offset off)> ApplyRotation(List<(Position pos, Offset off)> originalRows, Rotation rotation)
-    {
-        if (rotation == Rotation.None_0) return originalRows;
+                Position column = new(x, 0, z);
+                int baseDelta = BaseDelta(column, rows, settings.Version, useBaseY, limit);
+                if (baseDelta >= limit)
+                    continue;
 
-        Position originPos = originalRows[0].pos;
-        var rotatedList = new List<(Position pos, Offset off)>();
+                if (!settings.MatchBedrockDrop)
+                {
+                    // Keep the numeric Y placeholder in the historical Java 1.8+ output.
+                    PrintMatch(column, baseDelta, heightKnown: !bedrock);
+                    continue;
+                }
 
-        foreach (var (pos, off) in originalRows)
+                for (long y = settings.MinY; y <= settings.MaxY; y++)
+                {
+                    Position candidate = new(x, (int)y, z);
+                    int delta = baseDelta + DropDelta(candidate, rows, limit - baseDelta);
+                    if (delta < limit)
+                        PrintMatch(candidate, delta, heightKnown: true);
+                }
+            }
+        });
+
+        if (bedrock)
+            Console.WriteLine($"Matches for {rotation}: {matchCount}");
+
+        void PrintMatch(Position candidate, int error, bool heightKnown)
         {
-            Position relPos = pos - originPos;
-            Position rotatedRelPos = relPos.Rotate(rotation);
-            Offset rotatedOff = off.Rotate(rotation);
-
-            rotatedList.Add((originPos + rotatedRelPos, rotatedOff));
-        }
-
-        return rotatedList;
-    }
-
-    private static bool CheckPos(Position testpos, List<(Position pos, Offset off)> rows, Position recorigin, Version version)
-    {
-        foreach (var (pos, off) in rows)
-        {
-            Position posAbs = testpos + pos - recorigin;
-            Offset testoff = GrassOffsetFromPos(posAbs, version);
-
-            if (testoff != off)
+            Position delta = candidate - origin;
+            string y = heightKnown ? candidate.Y.ToString() : "?";
+            string dy = heightKnown ? delta.Y.ToString() : "?";
+            double average = (double)error / rows.Length;
+            lock (consoleLock)
             {
-                return false;
+                matchCount++;
+                Console.WriteLine($"[{label}]{padding} {candidate.X,6} {y,6} {candidate.Z,6}    avg delta: {average:F3}    delta: {delta.X,6} {dy,6} {delta.Z,6}");
             }
         }
-        return true;
     }
 
-    private static double? GetPosDelta(Position testpos, List<(Position pos, Offset off)> rows, Position recorigin, Version version, int grassCount, double maxTotalDelta)
+    private static Observation[] ApplyRotation(List<Observation> rows, Position origin, Rotation rotation)
     {
-        double totalDelta = 0.0;
-        Position tempPos = testpos - recorigin;
-
-        foreach (var (pos, off) in rows)
+        var relative = new Observation[rows.Count];
+        for (int i = 0; i < relative.Length; i++)
         {
-            Position posAbs = tempPos + pos;
-            Offset testoff = GrassOffsetFromPos(posAbs, version);
+            Observation row = rows[i];
+            relative[i] = new Observation((row.Position - origin).Rotate(rotation), row.Offset.Rotate(rotation), row.Drop);
+        }
+        return relative;
+    }
 
-            totalDelta += (off - testoff).Abs();
-            if (totalDelta >= maxTotalDelta)
+    private static int BaseDelta(Position candidate, Observation[] rows, Version version, bool useY, double limit)
+    {
+        int delta = 0;
+        foreach (Observation row in rows)
+        {
+            Position actual = candidate + row.Position;
+            Offset sampled = version == Version.Bedrock
+                ? BedrockOffsets.Sample(actual.X, actual.Z)
+                : JavaOffset(actual, version);
+            Offset difference = sampled - row.Offset;
+            delta += useY ? difference.Abs() : Math.Abs(difference.X) + Math.Abs(difference.Z);
+            if (delta >= limit)
+                break;
+        }
+        return delta;
+    }
+
+    private static int DropDelta(Position candidate, Observation[] rows, double limit)
+    {
+        int delta = 0;
+        foreach (Observation row in rows)
+        {
+            if (row.Drop is not int observed)
+                continue;
+
+            Position actual = candidate + row.Position;
+            int sampled = BedrockOffsets.GrassDrop(actual, BedrockOffsets.Sample(actual.X, actual.Z));
+            delta += Math.Abs(sampled - observed);
+            if (delta >= limit)
+                break;
+        }
+        return delta;
+    }
+
+    private static Offset JavaOffset(Position position, Version version)
+    {
+        int y = version == Version.PostB1_5 ? position.Y : 0;
+        long seed = unchecked((long)(position.X * XMult) ^ (long)(position.Z * ZMult) ^ (long)y);
+        seed = unchecked(seed * seed * LcgMult + seed * LcgAddend);
+        return new Offset((sbyte)(seed >> 16 & 15), (sbyte)(seed >> 20 & 15), (sbyte)(seed >> 24 & 15));
+    }
+
+    private static List<Observation> LoadObservations(string path)
+    {
+        var rows = new List<Observation>();
+        int lineNumber = 0;
+        Span<int> values = stackalloc int[7];
+        foreach (string line in File.ReadLines(path))
+        {
+            lineNumber++;
+            if (string.IsNullOrWhiteSpace(line))
+                continue;
+
+            string[] fields = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (fields.Length != 6 && fields.Length != 7)
+                throw new ArgumentException($"{path}, line {lineNumber}: expected six or seven integers.");
+
+            for (int i = 0; i < fields.Length; i++)
             {
-                return null;
+                if (!int.TryParse(fields[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out values[i]))
+                    throw new ArgumentException($"{path}, line {lineNumber}: '{fields[i]}' is not a valid integer.");
             }
+
+            if (values[3] is < 0 or > 15 || values[4] is < 0 or > 15 || values[5] is < 0 or > 15
+                || fields.Length == 7 && (values[6] is < 0 or > 3))
+                throw new ArgumentException($"{path}, line {lineNumber}: offset steps must be 0–15 and the grass drop 0–3.");
+
+            Position position = new(values[0], values[1], values[2]);
+            Offset offset = new((sbyte)values[3], (sbyte)values[4], (sbyte)values[5]);
+            rows.Add(new Observation(position, offset, fields.Length == 7 ? values[6] : null));
         }
-
-        return totalDelta / grassCount;
-    }
-
-    private static Offset GrassOffsetFromPos(Position p, Version version)
-    {
-        return GrassOffset(p.X, p.Y, p.Z, version);
-    }
-
-    private static Offset GrassOffset(int x, int y, int z, Version version)
-    {
-        long seed = version switch
-        {
-            Version.PostB1_5 => GetCoordRandom(x, y, z),
-            Version.Post1_8 => GetCoordRandom(x, 0, z),
-            _ => 0
-        };
-
-        return new Offset(
-            (sbyte)(seed >> 16 & 15),
-            (sbyte)(seed >> 20 & 15),
-            (sbyte)(seed >> 24 & 15)
-        );
-    }
-
-    private static long GetCoordRandom(int x, int y, int z)
-    {
-        long seed = (long)(x * XMult) ^ (long)(z * ZMult) ^ (long)y;
-        seed = seed * seed * LcgMult + seed * LcgAddend;
-        return seed;
-    }
-
-    private static List<(Position pos, Offset off)> LoadGrassPositions(string path)
-    {
-        var list = new List<(Position pos, Offset off)>();
-
-        foreach (var line in File.ReadLines(path))
-        {
-            if (string.IsNullOrWhiteSpace(line)) continue;
-
-            var parts = line.Split((char[])null!, StringSplitOptions.RemoveEmptyEntries);
-
-            var pos = new Position(
-                int.Parse(parts[0]),
-                int.Parse(parts[1]),
-                int.Parse(parts[2])
-            );
-
-            var off = new Offset(
-                sbyte.Parse(parts[3]),
-                sbyte.Parse(parts[4]),
-                sbyte.Parse(parts[5])
-            );
-
-            list.Add((pos, off));
-        }
-
-        return list;
+        return rows;
     }
 }
